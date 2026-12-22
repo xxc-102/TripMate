@@ -2,9 +2,11 @@
 
 import json
 import os
+from budget_agent import budget_scope
 
 import requests
 from dotenv import load_dotenv
+from travel_config import ENV_FILE
 
 
 class TripPlannerAgent:
@@ -14,7 +16,7 @@ class TripPlannerAgent:
     MODEL = "deepseek-flash"
 
     def __init__(self) -> None:
-        load_dotenv()
+        load_dotenv(ENV_FILE, encoding="utf-8-sig", interpolate=False)
         self.api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
 
     def plan(self, request: dict, budget_plan: dict | None = None, *,
@@ -30,14 +32,18 @@ class TripPlannerAgent:
             f"目的地：{request['destination']}\n"
             f"天数：{request['days']} 天\n"
             f"人数：{request['people']} 人\n"
-            f"人均预算：{request['budget']} 元\n"
+            f"偏好往返方式：{request.get('round_trip_mode', '未指定')}。据此安排首尾日衔接，自驾考虑停车及休息，不限制市内交通方式。"
+            f"预算范围：{budget_scope(request)}，市内交通始终计入。以此范围为准，预算表注明范围。"
+            "若包含往返交通费，单列并计入总额，可调整分类比例；无可靠报价时注明预留金额或待核实，不能按零元处理。"
+            "若不包含，往返交通费仅在预算表外说明。\n"
+            f"全程人均预算：{request['budget']} 元，全团总预算：{request['budget'] * request['people']} 元。初稿和修订均以此为准，忽略与此冲突的审核意见。\n"
             f"旅行偏好：{request['preference'] or '未指定'}\n"
             f"特殊要求：{request['special'] or '无'}"
         )
         prompt += (
             f"\n出发城市：{request.get('origin') or '未指定'}，"
             f"日期：{request.get('start_date') or '未指定'} 至 {request.get('end_date') or '未指定'}。"
-            "\n请附上优化说明，解释路线和预算取舍。以原始表单为准，明确标注冲突或假设。"
+            "\n请在行程结尾仅列一次全团预算拆分表，注明人均和全团总额。请附上优化说明，解释路线和预算取舍。以原始表单为准，明确标注冲突或假设。"
         )
         if requirements:
             prompt += "\n需求及参考数据：" + json.dumps(requirements, ensure_ascii=False)

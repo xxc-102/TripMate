@@ -8,6 +8,7 @@ from functools import lru_cache
 import requests
 from pathlib import Path
 from dotenv import dotenv_values
+from travel_config import windows_user_value
 
 from review_agent import QwenAgent, valid_list
 
@@ -38,6 +39,7 @@ class Amap:
     def __init__(self, key, mode):
         self.key = key
         self.mode = mode
+        self.choices = {}
         self.last = 0
         self.stop_reason = ""
         self.locate = lru_cache(maxsize=256)(self._locate)
@@ -67,13 +69,19 @@ class Amap:
         return data
 
     def _locate(self, city, name):
-        data = self.get("place/text", city=city, citylimit="true", keywords=name, offset=5)
-        pois = data.get("pois") or []
-        exact = [p for p in pois if p.get("name") == name]
-        matches = exact or [p for p in pois if name in p.get("name", "")]
-        if len(matches) != 1:
-            return None
-        poi = matches[0]
+        data = self.get("place/text", city=city, citylimit="true", keywords=name, offset=15)
+        options = {}
+        for poi in data.get("pois") or []:
+            point = self._point(poi)
+            if point and point[0]:
+                area = " ".join(str(poi.get(k) or "") for k in ("adname", "address")).strip()
+                options[point] = (area, str(poi.get("type") or ""))
+        self.choices[city, name] = [(point, info[0]) for point, info in options.items()]
+
+        return next(iter(options), None)
+
+    @staticmethod
+    def _point(poi):
         location = poi.get("location")
         if not isinstance(location, str):
             return None
@@ -85,12 +93,13 @@ class Amap:
             pass
         return None
 
-    def _route(self, city, origin, destination):
+    def _route(self, city, origin, destination, mode=None):
+        mode = mode or self.mode
         params = {"origin": origin, "destination": destination}
-        if self.mode == "公交":
+        if mode == "公交":
             params.update(city=city, cityd=city)
-        data = self.get("direction/" + MODES[self.mode], **params)
-        field = "transits" if self.mode == "公交" else "paths"
+        data = self.get("direction/" + MODES[mode], **params)
+        field = "transits" if mode == "公交" else "paths"
         try:
             path = data["route"][field][0]
             distance, duration = int(path["distance"]), int(path["duration"])
@@ -126,40 +135,64 @@ class Amap:
             return " → ".join(points[i][0] for i in best) + f"（预计节省 {saved} 分钟）"
         return ""
 
-    def plan_day(self, day):
+    def plan_day(self, day, selected=None, modes=None):
         city = day["city"].strip()
         names = day["stops"]
         rows, meters, seconds, count = [], 0, 0, 0
-        points = [self.locate(city, n) if city and len(names) >= 2 else None for n in names]
+        points = selected if selected is not None else [
+            self.locate(city, n) if city and len(names) >= 2 else None for n in names]
+        choices = day.get("choices", {n: self.choices.get((city, n), []) for n in names})
+        modes = modes or [self.mode] * (len(points)-1)
+        legs = []
         for i, (a, b) in enumerate(zip(points, points[1:])):
+            result = None
             row = {"起点": a[0] if a else names[i], "终点": b[0] if b else names[i+1],
-                   "距离": "—", "预计用时": "—", "状态": "地点未匹配或有重名"}
+                   "距离": "—", "预计用时": "—", "状态": ""}
+            if not a or not b:
+                row["状态"] = "；".join(n + ("待确认" if choices[n] else "未找到")
+                                        for n, pt in zip(names[i:i+2], (a, b)) if not pt)
             if a and b:
-                result = self.route(city, a[1], b[1])
+                if (day.get("legs") and day["modes"][i] == modes[i]
+                        and day["points"][i:i+2] == [a,b] and day["legs"][i]):
+                    result = day["legs"][i]
+                else:
+                    result = self.route(city, a[1], b[1], modes[i])
                 row["状态"] = "无可用路线"
                 if result:
                     m, s = result
                     meters += m
                     seconds += s
                     count += 1
-                    row.update(距离=f"{m/1000:.2f} km", 预计用时=f"{math.ceil(s/60)} 分钟", 状态=self.mode)
+                    row.update(距离=f"{m/1000:.2f} km", 预计用时=f"{math.ceil(s/60)} 分钟", 状态=modes[i])
+            legs.append(result)
             rows.append(row)
         suggestion = ""
-        if 4 <= len(points) <= 12 and count == len(rows) and self.mode != "公交":
+        if 4 <= len(points) <= 12 and count == len(rows) and self.mode != "公交" and set(modes) == {self.mode}:
             suggestion = self.faster_order(city, points, seconds)
         return {"day": day["day"], "city": city, "rows": rows, "count": count,
-                "suggestion": suggestion,
+                "modes": modes, "legs": legs, "suggestion": suggestion, "choices": choices, "points": points, "stops": names,
                 "km": meters/1000, "minutes": math.ceil(seconds/60)}
 
 
-def plan_routes(request, final, mode):
-    env_file = Path(__file__).resolve().with_name(".env")
+def amap_key():
+    from travel_config import ENV_FILE as env_file
     key = os.getenv("AMAP_KEY", "").strip()
     if not key:
         config = dotenv_values(env_file, encoding="utf-8-sig")
-        key = (config.get("AMAP_KEY") or "").strip()
+        key = (config.get("AMAP_KEY") or "").strip() or windows_user_value("AMAP_KEY")
+    return key
+
+
+def recalculate(day, mode, selected, modes=None):
+    client = Amap(amap_key(), mode)
+    updated = client.plan_day(day, selected, modes)
+    return updated, client.stop_reason
+
+
+def plan_routes(request, final, mode):
+    key = amap_key()
     if not key:
-        return [], "未读取到 AMAP_KEY，请在与 app.py 同目录的 .env 中填写并保存。"
+        return [], "未读取到 AMAP_KEY，请检查环境变量或项目根目录 .env。"
     if not key.isascii() or not key.isalnum():
         return [], "AMAP_KEY 格式异常，请检查是否包含空格、中文引号或其他符号。"
     client = Amap(key, mode)

@@ -2,15 +2,17 @@
 
 import json
 import os
+from budget_agent import budget_scope
 import re
 
 import requests
 from dotenv import load_dotenv
+from travel_config import ENV_FILE
 
 
 class QwenAgent:
     def __init__(self):
-        load_dotenv()
+        load_dotenv(ENV_FILE, encoding="utf-8-sig", interpolate=False)
         self.key = (os.getenv("Qianwen_API_KEY", "").strip()
                     or os.getenv("DASHSCOPE_API_KEY", "").strip())
         if not self.key or not self.key.isascii() or not self.key.isprintable():
@@ -83,14 +85,24 @@ def valid_list(value):
     return isinstance(value, list) and all(isinstance(s, str) and s.strip() for s in value)
 
 
+def model_form(request):
+    form = dict(request)
+    form["偏好往返方式"] = form.pop("round_trip_mode", "未指定")
+    amount = form.pop("budget")
+    form["预算范围"] = budget_scope(request)
+    form["全程人均预算（元）"] = amount
+    form["全程全团总预算（元）"] = amount * form["people"]
+    return form
+
+
 class RequirementAgent(QwenAgent):
     def analyze(self, request):
         result = self._ask(
             "需求分析",
             '格式为 {"preferences":[],"constraints":[],"conflicts":[]}。'
-            "提取旅行偏好 preferences、硬性约束 constraints、需澄清的矛盾 conflicts。"
-            "三个字段均为字符串数组，未提及用空数组。区分人均和总预算，不推测未填写的要求。",
-            request,
+            "有历次修改要求时，最新要求覆盖冲突的旧偏好，保留其他要求。提取旅行偏好 preferences、硬性约束 constraints、需澄清的矛盾 conflicts。"
+            "三个字段均为字符串数组，未提及用空数组。预算由程序单独提供，不要在任何字段中重复或推算预算，不推测未填写的要求。",
+            {k: v for k, v in request.items() if k != "budget"},
         )
         fields = ("preferences", "constraints", "conflicts")
         if not all(valid_list(result.get(k)) for k in fields):
@@ -103,12 +115,12 @@ class ItineraryReviewAgent(QwenAgent):
         result = self._ask(
             "行程审查",
             '格式为 {"issues":[]}。'
-            "独立审查行程。以原始表单为准，核对天数、预算、节奏、交通、餐饮、特殊要求。"
+            "独立审查行程。核对预算范围，市内交通始终计入，核对偏好往返方式，往返交通费按表单选择计入或排除。全团费用只与全团总预算比较，分类额度为全团额度，per_day 为人均每日额度。以原始表单为准，核对天数、预算、节奏、交通、餐饮、特殊要求。"
             "若需求中有天气字段，按日期和城市核对预报，检查雷暴、大风、高降水概率时的户外活动"
             "是否已调整或有可行的室内备选，指出无预报日期上虚构的天气。"
             "仅对明确可修正的问题提出具体修改建议，不把缺少实时信息当作错误。"
             "返回 issues 字符串数组，每项写明问题及改法，无需修改时返回空数组。",
-            {"表单": request, "需求": requirements, "预算": budget, "行程": draft},
+            {"表单": model_form(request), "需求": requirements, "预算": budget, "行程": draft},
         )
         if not valid_list(result.get("issues")):
             raise RuntimeError("千问审查结果缺少有效的 issues 列表，请重试。")
